@@ -57,7 +57,7 @@ without furthur checks.
 
 - `config/relay_acl_allow`
 
-  Allowed IP ranges in CIDR notation, one per line.
+  Allowed IP ranges in CIDR notation, one per line. An address without a prefix is a single host (/32 or /128).
 
 Back in the day, ISPs enabled all of their IP space to relay. That proved
 problematic for users who took their laptops and mobile phones elsewhere and

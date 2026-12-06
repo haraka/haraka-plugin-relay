@@ -2,21 +2,22 @@
 //
 // documentation via: haraka -h relay
 
-const net = require('node:net')
+import net from 'node:net'
+import { domainToASCII } from 'node:url'
 
-const ipaddr = require('ipaddr.js')
+import ipaddr from 'ipaddr.js'
 
-exports.register = function () {
-  this.load_relay_ini() // plugin.cfg = { }
+export function register() {
+  this.load_relay_ini()
 
   if (this.cfg.relay.acl) {
-    this.load_acls() // plugin.acl_allow = [..]
+    this.load_acls()
     this.register_hook('connect_init', 'acl')
     this.register_hook('connect', 'pass_relaying')
   }
 
   if (this.cfg.relay.force_routing || this.cfg.relay.dest_domains) {
-    this.load_dest_domains() // plugin.dest.domains = { }
+    this.load_dest_domains()
   }
 
   if (this.cfg.relay.force_routing) {
@@ -32,7 +33,7 @@ exports.register = function () {
   }
 }
 
-exports.load_relay_ini = function () {
+export function load_relay_ini() {
   this.cfg = this.config.get(
     'relay.ini',
     {
@@ -49,45 +50,55 @@ exports.load_relay_ini = function () {
   )
 }
 
-exports.load_dest_domains = function () {
-  this.dest = this.config.get('relay_dest_domains.ini', 'ini', () => {
+export function load_dest_domains() {
+  const cfg = this.config.get('relay_dest_domains.ini', 'ini', () => {
     this.load_dest_domains()
   })
+
+  // recipient hosts arrive lower case and in ASCII (punycode) form
+  const domains = cfg.domains && Object.create(null)
+  for (const [domain, route] of Object.entries(cfg.domains ?? {})) {
+    domains[domainToASCII(domain) || domain.toLowerCase()] = route
+  }
+  this.dest = { ...cfg, domains }
 }
 
-exports.load_acls = function () {
+export function load_acls() {
   const file_name = 'relay_acl_allow'
 
-  // load with a self-referential callback
-  this.acl_allow = this.config.get(file_name, 'list', () => {
+  const entries = this.config.get(file_name, 'list', () => {
     this.load_acls()
   })
 
-  for (let i = this.acl_allow.length - 1; i >= 0; i--) {
-    // Strip inline comments (e.g. "8.8.8.8/32 # note" → "8.8.8.8/32")
-    const entry = this.acl_allow[i].split('#')[0].trim()
-    if (!entry) {
-      this.acl_allow.splice(i, 1)
+  /** @type {string[]} */
+  this.acl_allow = []
+  for (const line of entries) {
+    // 1.x accepted text after the entry, as in "10.0.0.0/8 office"
+    const [entry] = line.split('#')[0].trim().split(/\s/)
+    if (!entry) continue
+
+    const [ip, prefix] = entry.split('/')
+    if (!net.isIP(ip)) {
+      this.logerror(`invalid entry in ${file_name}: ${ip}`)
       continue
     }
 
-    const cidr = entry.split('/')
-    if (!net.isIP(cidr[0])) {
-      this.logerror(this, `invalid entry in ${file_name}: ${cidr[0]}`)
-      this.acl_allow.splice(i, 1)
+    if (!prefix) {
+      const bits = net.isIPv6(ip) ? 128 : 32
+      this.loginfo(`appending /${bits} to ${ip} in ${file_name}`)
+      this.acl_allow.push(`${ip}/${bits}`)
       continue
     }
 
-    if (!cidr[1]) {
-      this.logerror(this, `appending missing CIDR suffix in: ${file_name}`)
-      this.acl_allow[i] = `${cidr[0]}/32`
-    } else {
-      this.acl_allow[i] = entry
+    if (!ipaddr.isValidCIDR(entry)) {
+      this.logerror(`invalid CIDR prefix in ${file_name}: ${entry}`)
+      continue
     }
+    this.acl_allow.push(entry)
   }
 }
 
-exports.acl = function (next, connection) {
+export function acl(next, connection) {
   if (!this.cfg.relay.acl) return next()
 
   connection.logdebug(
@@ -105,23 +116,27 @@ exports.acl = function (next, connection) {
   return next(OK)
 }
 
-exports.pass_relaying = (next, connection) => {
+export function pass_relaying(next, connection) {
   if (connection.relaying) return next(OK)
   next()
 }
 
-exports.is_acl_allowed = function (connection) {
+/**
+ * @param {any} connection
+ * @returns {boolean} the remote IP is in relay_acl_allow
+ */
+export function is_acl_allowed(connection) {
   if (!this.acl_allow?.length) return false
 
   const { ip } = connection.remote
 
   for (const item of this.acl_allow) {
     connection.logdebug(this, `checking if ${ip} is in ${item}`)
-    const cidr = item.split('/')
-    const c_net = cidr[0]
-    const c_mask = parseInt(cidr[1], 10) || (net.isIPv6(c_net) ? 128 : 32)
+    const [c_net, prefix] = item.split('/')
+    if (!net.isIP(c_net)) continue
 
-    if (!net.isIP(c_net)) continue // bad config entry
+    const bits = parseInt(prefix, 10)
+    const c_mask = Number.isNaN(bits) ? (net.isIPv6(c_net) ? 128 : 32) : bits
     if (net.isIPv4(ip) && net.isIPv6(c_net)) continue
     if (net.isIPv6(ip) && net.isIPv4(c_net)) continue
 
@@ -133,11 +148,17 @@ exports.is_acl_allowed = function (connection) {
   return false
 }
 
-exports.dest_domains = function (next, connection, params) {
+export function dest_domains(next, connection, params) {
   if (!this.cfg.relay.dest_domains) return next()
 
   const { relaying, transaction } = connection ?? {}
   if (!transaction) return next()
+
+  // RFC 5321 §4.5.1: MUST accept the Postmaster that core made from RCPT TO:<Postmaster>
+  if (this.is_own_postmaster(params[0], connection)) {
+    transaction.results.add(this, { skip: 'relay_dest_domain(postmaster)' })
+    return next()
+  }
 
   // Relaying granted by ACL or AUTH skips the check. Relaying granted here
   // for an earlier recipient must not, or any later recipient is relayed.
@@ -199,7 +220,19 @@ exports.dest_domains = function (next, connection, params) {
   next(DENY, 'Mail for that recipient is not accepted here.')
 }
 
-exports.force_routing = function (next, hmail, domain) {
+/**
+ * @param {any} rcpt
+ * @param {any} connection
+ * @returns {boolean} rcpt is the address core substitutes for RCPT TO:<Postmaster>
+ */
+export function is_own_postmaster(rcpt, connection) {
+  if (!rcpt?.address) return false
+  const configured = this.config.get('connection.ini')?.main?.postmaster
+  const own = configured || `postmaster@${connection.local?.host}`
+  return rcpt.address.toLowerCase() === own.replace(/^<|>$/g, '').toLowerCase()
+}
+
+export function force_routing(next, hmail, domain) {
   if (!this.cfg.relay.force_routing) return next()
   if (!this.dest?.domains) return next()
   let route = this.dest.domains[domain]
@@ -207,7 +240,7 @@ exports.force_routing = function (next, hmail, domain) {
   if (!route) {
     route = this.dest.domains.any
     if (!route) {
-      this.logdebug(this, `using MX lookup for: ${domain}`)
+      this.logdebug(`using MX lookup for: ${domain}`)
       return next()
     }
   }
@@ -217,22 +250,19 @@ exports.force_routing = function (next, hmail, domain) {
   try {
     ;({ nexthop } = JSON.parse(route))
   } catch (err) {
-    this.logerror(
-      this,
-      `force_routing: invalid JSON for ${domain}: ${err.message}`,
-    )
+    this.logerror(`force_routing: invalid JSON for ${domain}: ${err.message}`)
     return next()
   }
   if (!nexthop) {
-    this.logdebug(this, `using MX lookup for: ${domain}`)
+    this.logdebug(`using MX lookup for: ${domain}`)
     return next()
   }
 
-  this.logdebug(this, `using ${nexthop} for: ${domain}`)
+  this.logdebug(`using ${nexthop} for: ${domain}`)
   next(OK, nexthop)
 }
 
-exports.all = function (next, connection, params) {
+export function all(next, connection, params) {
   if (!this.cfg.relay.all) return next()
 
   connection.loginfo(this, `confirming recipient ${params[0]}`)

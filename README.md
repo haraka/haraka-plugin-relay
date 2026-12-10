@@ -97,7 +97,7 @@ The format is ini and entries are within the [domains] section. The key for each
 
 ### Force Route
 
-Think of force route as the equivalent of the transport map in Postfix or the smtproutes file in Qmail. Rather than looking up the MX for a host, the _nexthop_ value from the entry in the config file is used.
+Think of force route as the equivalent of the transport map in Postfix or the smtproutes file in Qmail. Rather than looking up the MX for a host, the _nexthop_ value from the entry in the config file is used. On a Haraka with the outbound `route` hook, force route answers it, so the _nexthop_ is chosen on every delivery attempt before any `get_mx` plugin runs; older Haraka versions ask it as a `get_mx` plugin.
 
 The value of "nexthop": can be a hostname or an IP, optionally follow by :port.
 

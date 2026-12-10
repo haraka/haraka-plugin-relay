@@ -460,6 +460,37 @@ describe('relay', () => {
         )
       })
     })
+
+    it('route hook relays to the nexthop', async () => {
+      t.plugin.dest = { domains: { foo: '{"nexthop":"other-server:2525"}' } }
+      const answer = await new Promise((resolve) => {
+        t.plugin.force_route(
+          (rc, changes) => resolve({ rc, changes }),
+          {},
+          { domain: 'foo' },
+        )
+      })
+      assert.deepEqual(answer, {
+        rc: OK,
+        changes: { relay: 'other-server:2525' },
+      })
+    })
+
+    it('route hook leaves a domain without a nexthop to get_mx', async () => {
+      t.plugin.dest = { domains: { foo: '{"action":"blah blah"}' } }
+      const rc = await new Promise((resolve) => {
+        t.plugin.force_route(resolve, {}, { domain: 'foo' })
+      })
+      assert.equal(rc, undefined)
+    })
+
+    it('get_mx leaves the domain to the route hook when core has one', async () => {
+      t.plugin.dest = { domains: { foo: '{"nexthop":"other-server"}' } }
+      const rc = await new Promise((resolve) => {
+        t.plugin.force_routing(resolve, { route: { domain: 'foo' } }, 'foo')
+      })
+      assert.equal(rc, undefined)
+    })
   })
 
   describe('all', () => {

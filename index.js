@@ -21,6 +21,7 @@ export function register() {
   }
 
   if (this.cfg.relay.force_routing) {
+    this.register_hook('route', 'force_route')
     this.register_hook('get_mx', 'force_routing')
   }
 
@@ -232,16 +233,20 @@ export function is_own_postmaster(rcpt, connection) {
   return rcpt.address.toLowerCase() === own.replace(/^<|>$/g, '').toLowerCase()
 }
 
-export function force_routing(next, hmail, domain) {
-  if (!this.cfg.relay.force_routing) return next()
-  if (!this.dest?.domains) return next()
+/**
+ * @param {string} domain
+ * @returns {string | undefined} the force_routing nexthop for domain
+ */
+export function nexthop_for(domain) {
+  if (!this.cfg.relay.force_routing) return
+  if (!this.dest?.domains) return
   let route = this.dest.domains[domain]
 
   if (!route) {
     route = this.dest.domains.any
     if (!route) {
       this.logdebug(`using MX lookup for: ${domain}`)
-      return next()
+      return
     }
   }
 
@@ -251,14 +256,41 @@ export function force_routing(next, hmail, domain) {
     ;({ nexthop } = JSON.parse(route))
   } catch (err) {
     this.logerror(`force_routing: invalid JSON for ${domain}: ${err.message}`)
-    return next()
+    return
   }
   if (!nexthop) {
     this.logdebug(`using MX lookup for: ${domain}`)
-    return next()
+    return
   }
 
   this.logdebug(`using ${nexthop} for: ${domain}`)
+  return nexthop
+}
+
+/**
+ * Routes a domain to its nexthop on every delivery attempt, on a Haraka
+ * with the route hook.
+ * @param {(code?: number, changes?: object) => void} next
+ * @param {any} hmail
+ * @param {{ domain: string }} route
+ */
+export function force_route(next, hmail, route) {
+  const nexthop = this.nexthop_for(route.domain)
+  if (!nexthop) return next()
+  next(OK, { relay: nexthop })
+}
+
+/**
+ * Routes a domain to its nexthop on a Haraka without the route hook.
+ * @param {(code?: number, mx?: string) => void} next
+ * @param {any} hmail
+ * @param {string} domain
+ */
+export function force_routing(next, hmail, domain) {
+  // force_route already answered for this domain
+  if (hmail?.route) return next()
+  const nexthop = this.nexthop_for(domain)
+  if (!nexthop) return next()
   next(OK, nexthop)
 }
 
